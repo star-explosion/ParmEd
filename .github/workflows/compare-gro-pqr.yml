@@ -70,7 +70,7 @@ jobs:
           errors = []
           from collections import Counter
           for f in ['test/files/09.DHFR-PME/conf.gro']:
-                  rows = []
+              rows = []
               for v in [0,0,1,1,0,1]:
                   proc = subprocess.run([sys.executable,'-c',worker,f], cwd=paths[v], stdout=subprocess.PIPE, text=True,check=True)
                   t, atoms, before, after = json.loads(proc.stdout.splitlines()[-1])
