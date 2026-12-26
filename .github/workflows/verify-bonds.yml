@@ -1,0 +1,48 @@
+name: Check bond searches
+on:
+  push:
+    branches: ['verify/view-indices-975ef11']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 975ef11bf9258b62ae9903541fc6c3ff0b68216a
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check pairlist callers and StructureView indexing
+        run: |
+          git rev-parse HEAD
+          git grep -n 'find_atom_pairs' HEAD^^ -- '*.py'
+          python -m pip install numpy==1.26.4 scipy
+          python -u - <<'PY'
+          import numpy as np
+          import parmed as p
+          import subprocess
+          from parmed.utils import find_atom_pairs
+          ns = {}
+          exec(subprocess.check_output(['git','show','ea32b47be30766c692d3079ee461cd0e7ad04374:parmed/utils/pairlist.py'],text=True),ns)
+          s=p.Structure()
+          for i in range(8):
+              s.add_atom(p.Atom(name='C',atomic_number=6),'LIG',i+1)
+          s.coordinates=[[i*0.25,0,0] for i in range(8)]
+          v=s.view[::2]
+          print('DETAIL view', [x.idx for x in v.atoms],v.coordinates.shape)
+          assert [x.idx for x in v.atoms]==[0,2,4,6]
+          for subset in (set(),{v.atoms[0]}):
+              expected=ns['find_atom_pairs'](v,2.0,subset)
+              print('CONTROL upstream',[[a.idx for a in r] for r in expected])
+              try:
+                  actual=find_atom_pairs(v,2.0,subset)
+              except IndexError as e:
+                  print('CONTROL candidate IndexError',e)
+              else:
+                  print('CONTROL candidate matches',actual==expected)
+          PY
