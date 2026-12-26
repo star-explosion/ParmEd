@@ -1,4 +1,4 @@
-name: Inspect repeated DHFR reads
+name: Compare bond assignment on identical GRO and PQR objects
 on:
   push:
     branches: ['verify/gro-pqr-cdd1e60']
@@ -30,58 +30,80 @@ jobs:
           git diff --exit-code HEAD^^^ HEAD -- test/files
           git worktree add --detach "$RUNNER_TEMP/original" HEAD^^^
           python -m pip install "numpy==${{ matrix.numpy }}"
-      - name: Compare each revision to itself and to the other revision
+      - name: Fork identical parsed atoms for both routines and compare neighbor order
         env:
           OPENBLAS_NUM_THREADS: '1'
           PYTHONHASHSEED: '0'
         run: |
           python -u - <<'PY'
-          import json, os, sys, subprocess, statistics
+          import ast, os, sys, subprocess, multiprocessing as mp
           from pathlib import Path
           import numpy as np
-          print("ENV", sys.version, np.__version__)
-          worker = """
-          from pathlib import Path
-          import sys, json, time, gc
           import parmed as p
           import parmed.structure as m
-          import parmed.utils.pairlist as pairlist
-          assert Path(m.__file__).resolve() == Path('parmed/structure.py').resolve()
-          assert Path(pairlist.__file__).resolve() == Path('parmed/utils/pairlist.py').resolve()
-          name = sys.argv[1]
-          parse = p.gromacs.GromacsGroFile.parse if name.endswith('.gro') else p.formats.PQRFile.parse
-          def bonds(s):
-              return sorted((min(b.atom1.idx,b.atom2.idx), max(b.atom1.idx,b.atom2.idx), b.order) for b in s.bonds)
-          gc.collect()
-          start = time.perf_counter()
-          s = parse(name, skip_bonds=False)
-          elapsed = time.perf_counter() - start
-          first = bonds(s)
-          atoms = [(type(a).__name__,a.name,a.atomic_number,a.residue.idx,a.residue.name,a.xx,a.xy,a.xz) for a in s.atoms]
-          s.assign_bonds()
-          second = bonds(s)
-          print(json.dumps([elapsed,atoms,first,second],allow_nan=False))
-          """
-          paths = [Path(os.environ['RUNNER_TEMP'])/'original', Path.cwd()]
-          fixtures = sorted(str(p) for p in Path('test/files').rglob('*') if p.suffix in ('.gro','.pqr'))
-          print("FILES", len(fixtures))
-          assert len(fixtures) >= 18
-          changed = []
-          errors = []
-          from collections import Counter
-          for f in ['test/files/09.DHFR-PME/conf.gro']:
-              rows = []
-              for v in [0,0,1,1,0,1]:
-                  proc = subprocess.run([sys.executable,'-c',worker,f], cwd=paths[v], stdout=subprocess.PIPE, text=True,check=True)
-                  t, atoms, before, after = json.loads(proc.stdout.splitlines()[-1])
-                  rows.append((v,Counter(map(tuple,before)),Counter(map(tuple,after))))
-                  print("RESULT",v,len(before),len(after),Counter(a[0] for a in atoms))
-              for i, (v,first,second) in enumerate(rows):
-                  for j in range(i):
-                      print("COMPARE",i,j,"version",v,rows[j][0],"first missing/extra",sum((rows[j][1]-first).values()),sum((first-rows[j][1]).values()),"second missing/extra",sum((rows[j][2]-second).values()),sum((second-rows[j][2]).values()))
-                  if first!=rows[0][1]:
-                      for delta,count in list(((first-rows[0][1])+(rows[0][1]-first)).items())[:3]:
-                          a,b,_=delta
-                          print("DIFF",delta,count,atoms[a],atoms[b], [e for e in first if a in e[:2] or b in e[:2]][:8])
-              print("CONTROL unique outputs by version", [len({frozenset(x.items()) for v,x,y in rows if v==k}) for k in [0,1]])
+          import parmed.utils.pairlist as pair
+          print("ENV", sys.version, np.__version__)
+          assert Path(m.__file__).resolve() == Path("parmed/structure.py").resolve()
+          assert Path(pair.__file__).resolve() == Path("parmed/utils/pairlist.py").resolve()
+          orig = Path(os.environ["RUNNER_TEMP"])/"original"
+          ns = vars(m).copy()
+          exec((orig/"parmed/utils/pairlist.py").read_text(), ns)
+          cls = next(c for c in ast.parse((orig/"parmed/structure.py").read_text()).body if isinstance(c,ast.ClassDef) and c.name=="Structure")
+          old = next(f for f in cls.body if isinstance(f,ast.FunctionDef) and f.name=="assign_bonds")
+          exec(compile(ast.Module(body=[old],type_ignores=[]),"<baseline>","exec"),ns)
+          variants = [ns["assign_bonds"], m.Structure.assign_bonds]
+          ctx = mp.get_context("fork")
+          fixtures = sorted(str(p) for p in Path("test/files").rglob("*") if p.suffix in (".gro",".pqr"))
+          print("FILES",len(fixtures))
+          assert len(fixtures) == 19
+          def run(s,v,pipe):
+              def observed_old(struct,dist,subset):
+                  result = original(struct,dist,subset)
+                  calls.append([(a.idx, tuple(b.idx for b in result[a.idx])) for a in subset])
+                  return result
+              def observed_new(coords,dist,queries,candidates):
+                  rows = []
+                  calls.append(rows)
+                  for a,partners in modified(coords,dist,queries,candidates):
+                      rows.append((a.idx, tuple(b.idx for b in partners)))
+                      yield a,partners
+              original = ns["find_atom_pairs"]
+              modified = m._iter_atom_pairs
+              ns["find_atom_pairs"] = observed_old
+              m._iter_atom_pairs = observed_new
+              for step in range(2):
+                  calls = []
+                  variants[v](s)
+                  rows = calls[0] if calls else []
+                  assert len(calls) <= 1
+                  edges = [(b.atom1.idx, b.atom2.idx, b.order) for b in s.bonds]
+                  atoms = [(a.atomic_number, a.name, a.xx,a.xy,a.xz) for a in s.atoms]
+                  pipe.send((rows,edges,atoms))
+              pipe.close()
+
+          for f in fixtures:
+              parse = p.gromacs.GromacsGroFile.parse if f.endswith('.gro') else p.formats.PQRFile.parse
+              repeats = 3 if 'DHFR-PME' in f else 1
+              for rep in range(repeats):
+                  s = parse(f,skip_bonds=True)
+                  assert len(s.atoms)>0
+                  jobs = []
+                  for v in (0,1):
+                      recv,send = ctx.Pipe(duplex=False)
+                      proc = ctx.Process(target=run,args=(s,v,send))
+                      proc.start()
+                      send.close()
+                      jobs.append((proc,recv))
+                  for step in (1,2):
+                      (a,b,c),(x,y,z) = [recv.recv() for proc,recv in jobs]
+                      assert c==z,(f,step,"atom data")
+                      assert a==x,(f,step,"query and neighbor order",len(a),len(x))
+                      assert b==y,(f,step,"ordered bonds",len(b),len(y))
+                      print("MATCH",f,rep,step,len(c),len(a),len(b))
+                  for proc,recv in jobs:
+                      proc.join()
+                      assert proc.exitcode==0
+                      recv.close()
+                  assert not s.bonds
+          print("CONTROL all comparisons passed",len(fixtures),"files")
           PY
