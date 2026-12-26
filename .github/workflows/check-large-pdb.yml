@@ -41,7 +41,7 @@ jobs:
           print("ENV", platform.platform(), sys.version, numpy.__version__)
           sample = os.environ['FILE']
           worker = """
-          import gc, json, os, pathlib, resource, sys, time
+          import gc, io, json, os, pathlib, resource, sys, time
           import parmed as p
           import numpy as np
           from parmed import structure as m
@@ -79,7 +79,9 @@ jobs:
           assert edges
           print(json.dumps([elapsed,peak,queries,len(s.atoms),len(edges)]),flush=True)
           for a in (np.asarray(edges),s.coordinates,np.asarray([a.atomic_number for a in s.atoms])):
-              np.save(sys.stdout.buffer,a,allow_pickle=False)
+              buf = io.BytesIO()
+              np.save(buf,a,allow_pickle=False)
+              sys.stdout.buffer.write(buf.getbuffer())
           """
           results = {'before':[], 'after':[]}
           reference = None
