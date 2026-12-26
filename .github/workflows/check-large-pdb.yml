@@ -1,0 +1,100 @@
+name: Compare large PDB reads
+on:
+  push:
+    branches: ['verify/large-pdb-cdd1e60']
+permissions:
+  contents: read
+jobs:
+  read:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        pdb: [overflow.pdb, 4lyt_vmd.pdb]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: cdd1e60ea2e43503a3ff62f920965c8f5d5f396d
+          fetch-depth: 4
+          persist-credentials: false
+          path: after
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Prepare both source trees
+        run: |
+          test "$(git -C after rev-parse HEAD^^^)" = "ea32b47be30766c692d3079ee461cd0e7ad04374"
+          git -C after worktree add --detach ../before ea32b47be30766c692d3079ee461cd0e7ad04374
+          git -C before rev-parse HEAD
+          git -C after rev-parse HEAD
+          cmp before/test/files/${{ matrix.pdb }} after/test/files/${{ matrix.pdb }}
+          python -m pip install numpy==1.26.4
+      - name: Compare full reads in fresh processes
+        env:
+          FILE: ${{ matrix.pdb }}
+          OPENBLAS_NUM_THREADS: 1
+          PYTHONHASHSEED: 0
+        run: |
+          python -u - <<'PY'
+          import io, json, os, platform, statistics, subprocess, sys, numpy
+          print("ENV", platform.platform(), sys.version, numpy.__version__)
+          sample = os.environ['FILE']
+          worker = """
+          import gc, json, os, pathlib, resource, sys, time
+          import parmed as p
+          import numpy as np
+          from parmed import structure as m
+          sample = os.environ['FILE']
+          cwd = pathlib.Path.cwd()
+          assert pathlib.Path(m.__file__).resolve() == cwd / 'parmed/structure.py'
+          assert pathlib.Path(p.utils.pairlist.__file__).resolve() == cwd / 'parmed/utils/pairlist.py'
+          queries = []
+          if sys.argv[1]=='0':
+              if cwd.name == 'before':
+                  original = m.find_atom_pairs
+                  def counted(struct, dist, subset):
+                      queries.append((len(struct.atoms),len(subset)))
+                      return original(struct, dist, subset)
+                  m.find_atom_pairs = counted
+              else:
+                  original = m._iter_atom_pairs
+                  def counted(coords, dist, q, candidates):
+                      q = list(q)
+                      queries.append((len(q),len(candidates)))
+                      return original(coords,dist,q,candidates)
+                  m._iter_atom_pairs = counted
+          gc.collect()
+          start = time.perf_counter()
+          s = p.read_PDB('test/files/'+sample)
+          elapsed = time.perf_counter() - start
+          peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+          if sample == 'overflow.pdb':
+              assert (len(s.atoms),len(s.residues))==(114277,25044)
+              assert all(a.idx==i and a.number==i+1 for i,a in enumerate(s.atoms))
+          else:
+              assert (len(s.atoms),len(s.residues))==(110237,35697)
+              np.testing.assert_allclose(s.box,[0,0,0,90,90,90])
+          edges=sorted((min(b.atom1.idx,b.atom2.idx),max(b.atom1.idx,b.atom2.idx),b.order) for b in s.bonds)
+          assert edges
+          print(json.dumps([elapsed,peak,queries,len(s.atoms),len(edges)]),flush=True)
+          for a in (np.asarray(edges),s.coordinates,np.asarray([a.atomic_number for a in s.atoms])):
+              np.save(sys.stdout.buffer,a,allow_pickle=False)
+          """
+          results = {'before':[], 'after':[]}
+          reference = None
+          for i in range(5):
+              for mode in (['before','after'] if i%2==0 else ['after','before']):
+                  out = io.BytesIO(subprocess.check_output([sys.executable,'-c',worker,str(i)],cwd=mode))
+                  seconds,peak,queries,n,bonds = json.loads(out.readline())
+                  arrays = [numpy.load(out,allow_pickle=False) for _ in range(3)]
+                  if reference is None: reference = arrays
+                  for x,y in zip(reference,arrays): numpy.testing.assert_array_equal(x,y)
+                  if i==0:
+                      print('WARMUP',mode,sample,n,bonds,'queries,candidates',queries)
+                  else:
+                      results[mode].append((seconds,peak))
+                      print('SAMPLE',i,mode,round(seconds,4),round(peak,2))
+          (a,b),(c,d) = [list(map(statistics.median, zip(*rows))) for rows in results.values()]
+          print(f'RESULT {sample} atoms={n} bonds={bonds} seconds={a:.4f}->{c:.4f} speedup={a/c:.3f} peak_MiB={b:.1f}->{d:.1f} identical bonds, orders, coordinates and elements')
+          PY
