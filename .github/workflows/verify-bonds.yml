@@ -1,0 +1,142 @@
+name: Check bond searches
+on:
+  push:
+    branches: ['verify/bonds-975ef11']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 975ef11bf9258b62ae9903541fc6c3ff0b68216a
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD^^)" = "ea32b47be30766c692d3079ee461cd0e7ad04374"
+          python -m pip install numpy==1.26.4 pytest pandas scipy netCDF4 networkx lxml
+          python -m pip install .
+      - name: Verify pair lists and benchmark assign_bonds
+        run: |
+          python -u - <<'PY'
+          import ast
+          import gc
+          import platform
+          import statistics
+          import subprocess
+          import time
+          import numpy as np
+          import parmed as p
+          from parmed import structure as mod
+          from parmed.utils import find_atom_pairs
+          from parmed.geometry import STANDARD_BOND_LENGTHS_SQUARED
+
+          def parent(path):
+              return subprocess.check_output(['git', 'show', 'ea32b47be30766c692d3079ee461cd0e7ad04374:' + path], text=True)
+          oldns = vars(mod).copy()
+          exec(parent('parmed/utils/pairlist.py'), oldns)
+          cls = next(x for x in ast.parse(parent('parmed/structure.py')).body if isinstance(x, ast.ClassDef) and x.name == 'Structure')
+          method = next(x for x in cls.body if isinstance(x, ast.FunctionDef) and x.name == 'assign_bonds')
+          exec(compile(ast.Module(body=[method], type_ignores=[]), '<parent>', 'exec'), oldns)
+          old, new = oldns['assign_bonds'], mod.Structure.assign_bonds
+          print('ENV',platform.platform(), platform.python_version(), np.__version__,p.__file__)
+          def edges(s):
+              return sorted(tuple(sorted((b.atom1.idx,b.atom2.idx))) for b in s.bonds)
+          def unknown(xyz):
+              s = p.Structure()
+              for i in range(len(xyz)):
+                  s.add_atom(p.Atom(atomic_number=6,name='C'), 'XXZ', i+1)
+              s.coordinates = xyz
+              return s
+          rng = np.random.default_rng(5873)
+          for n in [1,2,37,100]:
+              xyz = rng.uniform(-4,4,(n,3))
+              s = unknown(xyz)
+              for d in [0.5,1.9,3.5]:
+                  for subset in [None,set(),set(s.atoms[::4]),set(s.atoms)]:
+                      orig = oldns['find_atom_pairs'](s,d,subset)
+                      result = find_atom_pairs(s,d,subset)
+                      assert result == orig
+                      for i, row in enumerate(result):
+                          expected = {a for a in s.atoms if a.idx!=i and (subset is None or a in subset) and np.linalg.norm(xyz[i]-xyz[a.idx])<d}
+                          assert expected <= row
+              new(s)
+              expected = [(i,j) for i in range(n) for j in range(i+1,n) if np.sum((xyz[i]-xyz[j])**2) < STANDARD_BOND_LENGTHS_SQUARED[6,6]]
+              assert edges(s) == expected
+          cut = np.sqrt(STANDARD_BOND_LENGTHS_SQUARED[6,6])
+          for x in (cut-1e-8,cut,cut+1e-8):
+              s = unknown([[0,0,0],[x,0,0]])
+              new(s)
+              assert bool(s.bonds) == (x*x < STANDARD_BOND_LENGTHS_SQUARED[6,6])
+          print('CONTROL 48 pairlist comparisons, brute force and cutoff checks passed')
+          for name in ['2koc.pdb','2koc.cif','2igd.pdb','1gdu.pdb','4lzt.pdb','2igd_924wat.pdb','all-unknown']:
+              def load():
+                  if name == 'all-unknown':
+                      return unknown(np.arange(3000).reshape(1000,3)*0.25)
+                  parse = p.read_CIF if name.endswith('cif') else p.read_PDB
+                  return parse('test/files/'+name,skip_bonds=True)
+              s = load()
+              old(s)
+              expected = edges(s)
+              q = load()
+              new(q)
+              assert edges(q)==expected, name
+              if name.startswith('2koc'):
+                  models = load().get_coordinates('all')
+                  for xyz in models:
+                      a,b = load(),load()
+                      a.coordinates = xyz
+                      b.coordinates = xyz
+                      old(a)
+                      new(b)
+                      assert edges(a) == edges(b)
+                  print('MODELS',name,len(models))
+              times = {old:[],new:[]}
+              for i in range(8):
+                  for fun in ([old,new] if i%2==0 else [new,old]):
+                      v = load()
+                      gc.collect()
+                      start=time.perf_counter()
+                      fun(v)
+                      times[fun].append((time.perf_counter()-start)*1000)
+                      assert edges(v)==expected
+              a,b = map(statistics.median,times.values())
+              print(f'RESULT {name} atoms={len(q.atoms)} bonds={len(expected)} old_ms={a:.3f} new_ms={b:.3f} speedup={a/b:.2f}',flush=True)
+          pdb = p.read_PDB('test/files/2koc.pdb',skip_bonds=True)
+          cif = p.read_CIF('test/files/2koc.cif',skip_bonds=True)
+          assert [(a.residue.name,a.name) for a in pdb.atoms]==[(a.residue.name,a.name) for a in cif.atoms]
+          pdb0,cif0 = set(edges(pdb)),set(edges(cif))
+          new(pdb)
+          new(cif)
+          pdb1,cif1 = set(edges(pdb)),set(edges(cif))
+          print('DETAIL before', len(pdb0),len(cif0),'after',len(pdb1),len(cif1),'cif_only',len(cif1-pdb1),'pdb_only',len(pdb1-cif1),'cif_only_explicit',len((cif1-pdb1)&cif0))
+          for f in ['2igd.pdb','1gdu.pdb','2koc.cif']:
+              parse = p.read_CIF if f.endswith('cif') else p.read_PDB
+              times = {old:[],new:[]}
+              for i in range(7):
+                  rows = []
+                  for fun in ([old,new] if i%2==0 else [new,old]):
+                      mod.Structure.assign_bonds = fun
+                      gc.collect()
+                      start=time.perf_counter()
+                      s = parse('test/files/'+f)
+                      elapsed = (time.perf_counter()-start)*1000
+                      if i: times[fun].append(elapsed)
+                      rows.append(edges(s))
+                  assert rows[0] == rows[1]
+              a,b = map(statistics.median,times.values())
+              print(f'PARSE {f} old_ms={a:.3f} new_ms={b:.3f} speedup={a/b:.2f}')
+          mod.Structure.assign_bonds = new
+          PY
+      - name: Run structure and format tests
+        if: success() || failure()
+        run: |
+          cd test
+          python -m pytest -q -rs test_parmed_structure.py test_parmed_formats.py test_parmed_geometry.py test_parmed_cif.py test_parmed_modeller.py --tb=short
