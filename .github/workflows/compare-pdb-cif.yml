@@ -1,0 +1,121 @@
+name: Compare PDB and CIF bond assignment at the parser call site
+on:
+  push:
+    branches: ['verify/pdb-cif-cdd1e60']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        templates: [default, expanded]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: cdd1e60ea2e43503a3ff62f920965c8f5d5f396d
+          persist-credentials: false
+          fetch-depth: 4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify both revisions
+        run: |
+          git log -4 --format=%H
+          test "$(git rev-parse HEAD)" = cdd1e60ea2e43503a3ff62f920965c8f5d5f396d
+          test "$(git rev-parse HEAD~3)" = ea32b47be30766c692d3079ee461cd0e7ad04374
+          git diff --exit-code HEAD~3 HEAD -- test/files parmed/formats
+          git worktree add --detach "$RUNNER_TEMP/original" HEAD~3
+          python -m pip install numpy==2.3.5
+      - name: Compare ordered queries, neighbors, edges and atom data at assignment
+        env:
+          TEMPLATES: ${{ matrix.templates }}
+          OPENBLAS_NUM_THREADS: '1'
+          PYTHONHASHSEED: '0'
+        run: |
+          python -u - <<'PY'
+          import ast, os, sys, multiprocessing as mp
+          from pathlib import Path
+          from collections import Counter
+          import numpy as np
+          import parmed as p
+          import parmed.structure as m
+          import parmed.utils.pairlist as pair
+          mode = os.environ['TEMPLATES']
+          print('ENV',mode,sys.version,np.__version__,m.__file__)
+          assert Path(m.__file__).resolve() == Path('parmed/structure.py').resolve()
+          assert Path(pair.__file__).resolve() == Path('parmed/utils/pairlist.py').resolve()
+          parent=Path(os.environ['RUNNER_TEMP'])/'original'
+          ns=vars(m).copy()
+          exec((parent/'parmed/utils/pairlist.py').read_text(),ns)
+          cls=next(n for n in ast.parse((parent/'parmed/structure.py').read_text()).body if isinstance(n,ast.ClassDef) and n.name=='Structure')
+          old=next(n for n in cls.body if isinstance(n,ast.FunctionDef) and n.name=='assign_bonds')
+          exec(compile(ast.Module(body=[old],type_ignores=[]),'<baseline>','exec'),ns)
+          assign=m.Structure.assign_bonds
+          orig=ns['find_atom_pairs']
+          new=m._iter_atom_pairs
+          ctx=mp.get_context('fork')
+          counts=Counter()
+          def snapshot(s):
+              return ([(b.atom1.idx,b.atom2.idx,b.order) for b in s.bonds],
+                      [(a.atomic_number,a.name,a.xx,a.xy,a.xz) for a in s.atoms])
+          def baseline(s,libs,out):
+              rows=[]
+              def capture(struct,dist,subset):
+                  result=orig(struct,dist,subset)
+                  rows.extend((a.idx,tuple(b.idx for b in result[a.idx])) for a in subset)
+                  return result
+              ns['find_atom_pairs']=capture
+              ns['assign_bonds'](s,*libs)
+              out.send((rows,*snapshot(s)))
+              out.close()
+          def compare(s,*libs):
+              counts['calls']+=1
+              rows=[]
+              def capture(coords,dist,queries,candidates):
+                  for a,neighbors in new(coords,dist,queries,candidates):
+                      rows.append((a.idx,tuple(b.idx for b in neighbors)))
+                      yield a,neighbors
+              recv,send=ctx.Pipe(duplex=False)
+              proc=ctx.Process(target=baseline,args=(s,libs,send))
+              proc.start()
+              send.close()
+              m._iter_atom_pairs=capture
+              assign(s,*libs)
+              m._iter_atom_pairs=new
+              expected,bonds,atoms=recv.recv()
+              recv.close()
+              proc.join()
+              assert proc.exitcode==0
+              assert rows==expected,(path,'ordered queries or neighbors')
+              cur,data=snapshot(s)
+              assert bonds==cur,(path,'ordered bonds')
+              assert atoms==data,(path,'atom data')
+              counts['matches']+=1
+              counts['template_only' if not rows else 'distance']+=1
+              print('MATCH',path,len(data),len(rows),len(cur))
+          m.Structure.assign_bonds=compare
+          files=sorted(path for path in Path('test/files').rglob('*') if path.name.lower().endswith(('.pdb','.cif','.cif.gz','.pdb.gz')))
+          assert len(files)==63
+          for path in files:
+              read=p.read_PDB if '.pdb' in path.name else p.read_CIF
+              start=counts['calls']
+              try:
+                  read(str(path),expanded_residue_template_match=mode=='expanded')
+              except Exception as e:
+                  if counts['calls']!=start:
+                      raise
+                  print('PREPARSE',path,type(e).__name__,str(e)[:140])
+                  counts['not_parsed']+=1
+                  continue
+              if counts['calls']==start:
+                  print('BYPASS',path)
+                  counts['no_assignment']+=1
+              else:
+                  counts['parsed_with_assignment']+=1
+          print('RESULT',mode,len(files),dict(counts))
+          assert counts['matches']==counts['calls'] and counts['parsed_with_assignment']>=48
+          assert counts['template_only'] and counts['distance']
+          PY
