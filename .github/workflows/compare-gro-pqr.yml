@@ -1,0 +1,102 @@
+name: Check GRO and PQR bond assignment
+on:
+  push:
+    branches: ['verify/gro-pqr-cdd1e60']
+permissions:
+  contents: read
+jobs:
+  formats:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        numpy: ['1.26.4', '2.3.5']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: cdd1e60ea2e43503a3ff62f920965c8f5d5f396d
+          persist-credentials: false
+          fetch-depth: 4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify sources and set up matching dependencies
+        run: |
+          set -eu
+          git log -4 --format=%H
+          test "$(git rev-parse HEAD)" = cdd1e60ea2e43503a3ff62f920965c8f5d5f396d
+          test "$(git rev-parse HEAD^^^)" = ea32b47be30766c692d3079ee461cd0e7ad04374
+          git diff --exit-code HEAD^^^ HEAD -- test/files
+          git worktree add --detach "$RUNNER_TEMP/original" HEAD^^^
+          python -m pip install "numpy==${{ matrix.numpy }}"
+      - name: Compare both reads and repeated assignment on every fixture
+        env:
+          OPENBLAS_NUM_THREADS: '1'
+          PYTHONHASHSEED: '0'
+        run: |
+          python -u - <<'PY'
+          import json, os, sys, subprocess, statistics
+          from pathlib import Path
+          import numpy as np
+          print("ENV", sys.version, np.__version__)
+          worker = """
+          from pathlib import Path
+          import sys, json, time, gc
+          import parmed as p
+          import parmed.structure as m
+          import parmed.utils.pairlist as pairlist
+          assert Path(m.__file__).resolve() == Path('parmed/structure.py').resolve()
+          assert Path(pairlist.__file__).resolve() == Path('parmed/utils/pairlist.py').resolve()
+          name = sys.argv[1]
+          parse = p.gromacs.GromacsGroFile.parse if name.endswith('.gro') else p.formats.PQRFile.parse
+          def bonds(s):
+              return sorted((min(b.atom1.idx,b.atom2.idx), max(b.atom1.idx,b.atom2.idx), b.order) for b in s.bonds)
+          gc.collect()
+          start = time.perf_counter()
+          s = parse(name, skip_bonds=False)
+          elapsed = time.perf_counter() - start
+          first = bonds(s)
+          atoms = [(a.name,a.atomic_number,a.residue.idx,a.residue.name,a.xx,a.xy,a.xz) for a in s.atoms]
+          s.assign_bonds()
+          second = bonds(s)
+          print(json.dumps([elapsed,atoms,first,second],allow_nan=False))
+          """
+          paths = [Path(os.environ['RUNNER_TEMP'])/'original', Path.cwd()]
+          fixtures = sorted(str(p) for p in Path('test/files').rglob('*') if p.suffix in ('.gro','.pqr'))
+          print("FILES", len(fixtures))
+          assert len(fixtures) >= 18
+          changed = []
+          errors = []
+          for f in fixtures:
+              ref = None
+              times = [[],[]]
+              repeats = 5 if f.endswith(('/09.DHFR-PME/conf.gro','/2PPN_bulk.gro')) else 1
+              for r in range(repeats):
+                  for v in ([0,1] if r%2==0 else [1,0]):
+                      proc = subprocess.run([sys.executable,'-c',worker,f], cwd=paths[v], stdout=subprocess.PIPE, text=True)
+                      if proc.returncode:
+                          errors.append((f,v))
+                          continue
+                      t, atoms, before, after = json.loads(proc.stdout.splitlines()[-1])
+                      assert atoms
+                      if ref is None:
+                          ref = (atoms, before, after)
+                      assert atoms == ref[0], (f,v,'atom data')
+                      assert before == ref[1], (f,v,'first assignment')
+                      assert after == ref[2], (f,v,'repeated assignment')
+                      if r:
+                          times[v].append(t)
+              if ref is None:
+                  continue
+              atoms, before, after = ref
+              print("MATCH" if (f,0) not in errors and (f,1) not in errors else "INCOMPLETE", f,len(atoms),len(before),len(after))
+              if before != after:
+                  changed.append(f)
+              if all(len(x)==4 for x in times):
+                  a,b = map(statistics.median,times)
+                  print("RESULT",f,"median ms",round(a*1000,2),round(b*1000,2),"ratio",round(a/b,2))
+          print('CONTROL changes on reassigning in both versions',changed)
+          print('CONTROL parser errors (0=original, 1=candidate)',errors)
+          assert not errors
+          PY
