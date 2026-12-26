@@ -1,25 +1,28 @@
-name: Tests
-
+name: Check Python 3.11 and compare URL tests on both revisions
 on:
   push:
-    branches: master
-  pull_request:
-    branches: master
+    branches: ['verify/py311-bonds-cdd1e60']
+permissions:
+  contents: read
 
 jobs:
   build:
     name: Build (${{ matrix.python-version }}, ${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 24
     strategy:
+      fail-fast: false
       matrix:
         os: ["ubuntu-latest"]
-        python-version: ["3.11", "3.12", "3.13"]
+        python-version: ["3.11"]
 
     steps:
     - name: Check out source code
       uses: actions/checkout@v4
       with:
         fetch-depth: 0
+        persist-credentials: false
+        ref: cdd1e60ea2e43503a3ff62f920965c8f5d5f396d
 
     - name: Setup conda environment
       uses: conda-incubator/setup-miniconda@v3
@@ -38,13 +41,38 @@ jobs:
     - name: Install and test
       shell: bash -lx {0}
       run: |
-        env
+        test "$(git rev-parse HEAD)" = "cdd1e60ea2e43503a3ff62f920965c8f5d5f396d"
+        test "$(git rev-parse HEAD^^^)" = "ea32b47be30766c692d3079ee461cd0e7ad04374"
+        git rev-parse HEAD
         bash -ex devtools/ci/install.sh
 
-    - name: Upload Coverage Results
-      uses: codecov/codecov-action@v5
-      if: endsWith(github.ref, '/master')
-      with:
-        token: ${{ secrets.CODECOV_TOKEN }}
-        directory: test/
-        fail_ci_if_error: true
+    - name: Verify the installed package against the candidate
+      if: success() || failure()
+      shell: bash -l {0}
+      run: |
+        set -e
+        cd test
+        python - <<'PY'
+        import sys, pathlib, numpy, parmed
+        installed = pathlib.Path(parmed.__file__).parent
+        print("CONFIRMED", sys.version, numpy.__version__, installed)
+        for filename in ['structure.py', 'utils/pairlist.py']:
+            assert (installed / filename).read_bytes() == (pathlib.Path('../parmed') / filename).read_bytes()
+        PY
+
+    - name: Compare original and candidate download tests on this runner
+      if: success() || failure()
+      shell: bash -l {0}
+      run: |
+        set -e
+        git worktree add --detach ../upstream ea32b47be30766c692d3079ee461cd0e7ad04374
+        status=0
+        for root in "$PWD/../upstream" "$PWD"; do
+          pushd "$root/test"
+          git rev-parse HEAD
+          export PYTHONPATH="$(cd .. && pwd)"
+          python -c "import parmed,pathlib; print('IMPORT',parmed.__file__); assert pathlib.Path(parmed.__file__).resolve().parent == pathlib.Path('../parmed').resolve()"
+          python -m pytest -q --tb=short test_parmed_formats.py::TestFileDownloader test_parmed_genopen.py::TestGenopen::test_read_normal_URL test_parmed_genopen.py::TestGenopen::test_read_bzipped_URL test_parmed_genopen.py::TestGenopen::test_read_gzipped_URL || status=1
+          popd
+        done
+        exit "$status"
