@@ -66,13 +66,19 @@ jobs:
       run: |
         set -e
         git worktree add --detach ../upstream ea32b47be30766c692d3079ee461cd0e7ad04374
-        status=0
+        pair_rc=0
         for root in "$PWD/../upstream" "$PWD"; do
           pushd "$root/test"
           git rev-parse HEAD
           export PYTHONPATH="$(cd .. && pwd)"
           python -c "import parmed,pathlib; print('IMPORT',parmed.__file__); assert pathlib.Path(parmed.__file__).resolve().parent == pathlib.Path('../parmed').resolve()"
-          python -m pytest -q --tb=short test_parmed_formats.py::TestFileDownloader test_parmed_genopen.py::TestGenopen::test_read_normal_URL test_parmed_genopen.py::TestGenopen::test_read_bzipped_URL test_parmed_genopen.py::TestGenopen::test_read_gzipped_URL || status=1
+          rc=0
+          python -m pytest -q --tb=short test_parmed_formats.py::TestFileDownloader test_parmed_genopen.py::TestGenopen::test_read_normal_URL test_parmed_genopen.py::TestGenopen::test_read_bzipped_URL test_parmed_genopen.py::TestGenopen::test_read_gzipped_URL || rc=$?
+          echo "PYTEST_EXIT $rc"
+          if [ "$rc" != 0 ]; then
+            pair_rc=$rc
+          fi
           popd
         done
-        exit "$status"
+        echo "PAIR_EXIT $pair_rc"
+        exit "$pair_rc"
