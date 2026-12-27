@@ -1,0 +1,84 @@
+name: Compare load_file with matching PDB and mmCIF inputs
+on:
+  push:
+    branches: ['verify/read-both-formats-cdd1e60']
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        entry: ['4z10', '2koc']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: cdd1e60ea2e43503a3ff62f920965c8f5d5f396d
+          fetch-depth: 4
+          persist-credentials: false
+          path: after
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check revisions and paired fixtures
+        run: |
+          set -eu
+          git -C after worktree add --detach ../before ea32b47be30766c692d3079ee461cd0e7ad04374
+          git -C after log -4 --format=%H
+          test "$(git -C after rev-parse HEAD)" = cdd1e60ea2e43503a3ff62f920965c8f5d5f396d
+          test "$(git -C after rev-parse HEAD^^^)" = "$(git -C before rev-parse HEAD)"
+          for fmt in pdb cif; do
+            cmp before/test/files/${{ matrix.entry }}.$fmt after/test/files/${{ matrix.entry }}.$fmt
+          done
+          python -m pip install numpy==1.26.4
+      - name: Measure unmodified load_file and compare structures for each format
+        env:
+          ENTRY: ${{ matrix.entry }}
+          OPENBLAS_NUM_THREADS: 1
+          PYTHONHASHSEED: 0
+        run: |
+          python -u - <<'PY'
+          import os, sys, subprocess, statistics, io, numpy as np
+          print('CONTROL',sys.version,np.__version__,next(x.strip() for x in open('/proc/cpuinfo') if 'model name' in x))
+          child = """
+          import parmed as p
+          import sys, gc, resource
+          import numpy as np
+          from pathlib import Path
+          from time import perf_counter
+          assert Path(p.structure.__file__).resolve() == Path('parmed/structure.py').resolve()
+          assert Path(p.utils.pairlist.__file__).resolve() == Path('parmed/utils/pairlist.py').resolve()
+          gc.collect()
+          start = perf_counter()
+          s = p.load_file(sys.argv[1])
+          elapsed = perf_counter() - start
+          peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+          assert isinstance(s, p.Structure) and len(s.bonds)>0
+          xyz = s.get_coordinates('all')
+          assert xyz.ndim == 3 and xyz.shape[1:] == (len(s.atoms),3)
+          edges = sorted((min(b.atom1.idx,b.atom2.idx),max(b.atom1.idx,b.atom2.idx),b.order) for b in s.bonds)
+          labels = [(a.name,a.atomic_number,a.residue.idx,a.residue.name,a.residue.chain) for a in s.atoms]
+          print(elapsed,peak,len(s.atoms),len(s.bonds),len(xyz),flush=True)
+          np.savez(sys.stdout.buffer,xyz=xyz,edges=edges,labels=labels)
+          """
+          for fmt in ('pdb','cif'):
+              f = os.environ['ENTRY']+'.'+fmt
+              reference = None
+              times = {'before': [],'after': []}
+              for rep in range(7):
+                  for folder in (['before','after'] if rep%2 else ['after','before']):
+                      stream = io.BytesIO(subprocess.check_output([sys.executable,'-c',child,'test/files/'+f],cwd=folder))
+                      sec,peak,atoms,bonds,frames = stream.readline().decode().split()
+                      print('SAMPLE',f,rep,folder,sec,peak,atoms,bonds,frames)
+                      if f.startswith('2koc'):assert int(frames)>1
+                      with np.load(io.BytesIO(stream.read()),allow_pickle=False) as data:
+                          if reference is None:reference = dict(data)
+                          for name,arr in reference.items():
+                              np.testing.assert_array_equal(arr,data[name])
+                      if rep:times[folder].append((float(sec),float(peak)))
+              a,b=[list(map(statistics.median,zip(*x))) for x in times.values()]
+              print('CONTROL',f,atoms,bonds,frames,'14 reads matched for atom labels/elements, undirected bonds/orders and all coordinate frames')
+              print('RESULT',f,'seconds and peak MiB',a,b,'speedup',a[0]/b[0],'wins',sum(x[0]>y[0] for x,y in zip(*times.values())))
+          PY
