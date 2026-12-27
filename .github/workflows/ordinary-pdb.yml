@@ -36,7 +36,7 @@ jobs:
           from pathlib import Path
           import numpy as np
 
-          samples = ['ligand.pdb','ala_ala_ala.pdb','gaucu.pdb','1az5.pdb','2igd.pdb','2koc.pdb','2src.pdb','2igd_924wat.pdb','1kx5.pdb']
+          samples = ['methanol_ions.pdb','ala_ala_ala.pdb','gaucu.pdb','1az5.pdb','2igd.pdb','2koc.pdb','2src.pdb','2igd_924wat.pdb','1kx5.pdb']
           print("ENV", platform.platform(), sys.version, np.__version__)
           for sample in samples:
               a,b = (Path(mode,'test/files',sample).read_bytes() for mode in ('before','after'))
