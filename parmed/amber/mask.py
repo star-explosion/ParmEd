@@ -2,6 +2,9 @@
 Module for evaluating Amber Mask strings and translating them into lists in
 which a selected atom is 1 and one that's not is 0.
 """
+import re
+from functools import lru_cache
+
 from ..exceptions import MaskError
 from ..periodic_table import AtomicNum
 
@@ -615,15 +618,17 @@ class AmberMask(object):
             except KeyError:
                 raise MaskError('Unknown element %s' % atname)
         else:
+            matches = _name_matcher(atname)
             for i, atom in enumerate(self.parm.atoms):
-                mask[i] = mask[i] | int(_nameMatch(atname, getattr(atom, key)))
+                mask[i] = mask[i] | int(matches(str(getattr(atom, key))))
 
     #======================================================
 
     def _resname_select(self, resname, mask):
         """ Fills a _mask array with all residue names of a given name """
+        matches = _name_matcher(resname)
         for i, atm in enumerate(self.parm.atoms):
-            if _nameMatch(resname, atm.residue.name):
+            if matches(str(atm.residue.name)):
                 mask[i] = 1
             elif resname.isdigit():
                 mask[i] = mask[i] | int(int(resname) == atm.residue.idx + 1)
@@ -652,35 +657,22 @@ class AmberMask(object):
 
 #+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 
-def _nameMatch(atnam1, atnam2):
-    """
-    Determines if atnam1 matches atnam2, where atnam1 can have * as a wildcard
-    and spaces are ignored. atnam2 should come from the prmtop. We'll use regex
-    to do this.
-
-    We will replace * with a regex that will match any alphanumeric character
-    0 or more times: * --> \\w*
-
-    We will replace ? with a regex that will match exactly 1 alphanumeric
-    character: ? --> \\w
-
-    Then, we will substitute all instances of atnam2 in atnam1 with ''. If it's
-    a complete match, then our result will be a blank string (and will evaluate
-    to False for boolean conditions). If it's not blank, then it's not a full
-    match and should return False
-    """
-    import re
-    atnam1 = str(atnam1).replace(' ','')
-    atnam2 = str(atnam2).replace(' ','')
+def _name_matcher(pattern):
+    """Translate an Amber name pattern once per selector and reuse matches for repeated names."""
+    pattern = str(pattern).replace(' ', '')
     # Replace amber mask wildcards with appropriate regex wildcards and protect
     # the + (but protect backslashes)
     R = '<!PROTECT!>'
-    atnam1 = atnam1.replace('\\*', R).replace('*',r'\S*').replace(R, '*')
-    atnam1 = atnam1.replace('\\?', R).replace('?',r'\S').replace(R, '?')
-    atnam1 = atnam1.replace('\\+', R).replace('+',r'\+').replace(R, '+')
-    # Now replace just the first instance of atnam2 in atnam2 with '', and
-    # return *not* that
-    return atnam1 == atnam2 or not bool(re.sub(atnam1, '', atnam2, 1))
+    pattern = pattern.replace('\\*', R).replace('*',r'\S*').replace(R, '*')
+    pattern = pattern.replace('\\?', R).replace('?',r'\S').replace(R, '?')
+    pattern = pattern.replace('\\+', R).replace('+',r'\+').replace(R, '+')
+
+    @lru_cache()
+    def matches(name):
+        name = name.replace(' ', '')
+        return pattern == name or not re.sub(pattern, '', name, count=1)
+
+    return matches
 
 #+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 
