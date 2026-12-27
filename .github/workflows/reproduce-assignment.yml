@@ -1,0 +1,76 @@
+name: Reproduce the cost of bond assignment on the CHARMM and VMD PDB fixtures
+on:
+  push:
+    branches: ['verify/reproduce-assignment-cdd1e60']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        sample: [overflow.pdb, 4lyt_vmd.pdb]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: cdd1e60ea2e43503a3ff62f920965c8f5d5f396d
+          fetch-depth: 4
+          persist-credentials: false
+          path: after
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Confirm both checkouts and test inputs
+        run: |
+          set -e
+          git -C after worktree add --detach ../before ea32b47be30766c692d3079ee461cd0e7ad04374
+          git -C after log -4 --format=%H
+          test "$(git -C after rev-parse HEAD)" = "cdd1e60ea2e43503a3ff62f920965c8f5d5f396d"
+          test "$(git -C after rev-parse HEAD^^^)" = "$(git -C before rev-parse HEAD)"
+          cmp after/test/files/${{ matrix.sample }} before/test/files/${{ matrix.sample }}
+          python -m pip install numpy==1.26.4
+      - name: Time only assign_bonds on fresh structures and compare with standard read_PDB
+        env:
+          SAMPLE: ${{ matrix.sample }}
+          OPENBLAS_NUM_THREADS: 1
+          PYTHONHASHSEED: 0
+        run: |
+          python -u - <<'PY'
+          import io, os, sys, statistics, subprocess, numpy as np
+          sample = os.environ['SAMPLE']
+          print('ENV',sys.version,np.__version__)
+          command = """import parmed as p; from time import perf_counter as t; s=p.read_PDB('test/files/overflow.pdb', skip_bonds=True); start=t(); s.assign_bonds(); print(t()-start, len(s.atoms), len(s.bonds))""".replace('overflow.pdb', sample)
+          print('REPRODUCE python -c "'+command+'"')
+          check = """
+          from pathlib import Path
+          import sys
+          import numpy as np
+          assert Path(p.structure.__file__).resolve() == Path('parmed/structure.py').resolve()
+          assert Path(p.utils.pairlist.__file__).resolve() == Path('parmed/utils/pairlist.py').resolve()
+          edges = sorted((min(b.atom1.idx,b.atom2.idx),max(b.atom1.idx,b.atom2.idx),b.order) for b in s.bonds)
+          sys.stdout.flush()
+          for array in [np.asarray(edges),s.coordinates,np.asarray([a.atomic_number for a in s.atoms])]:
+              np.save(sys.stdout.buffer, array, allow_pickle=False)
+          """
+          normal = f"import parmed as p; s=p.read_PDB('test/files/{sample}'); print(-1, len(s.atoms), len(s.bonds))"
+          expected = {'overflow.pdb':(114277,89177),'4lyt_vmd.pdb':(110237,74843)}[sample]
+          times = {'before':[], 'after':[]}
+          reference = None
+          for rep in range(-1,5):
+              for folder in (['before','after'] if rep%2==0 else ['after','before']):
+                  body = normal if rep < 0 else command
+                  stream = io.BytesIO(subprocess.check_output([sys.executable,'-c',body+'\n'+check],cwd=folder))
+                  sec,atoms,bonds = stream.readline().split()
+                  print('SAMPLE',sample,rep,folder,float(sec),int(atoms),int(bonds))
+                  assert (int(atoms),int(bonds))==expected
+                  current = [np.load(stream,allow_pickle=False) for _ in range(3)]
+                  if reference is None:reference = current
+                  for data,ref in zip(current,reference):
+                      np.testing.assert_array_equal(data,ref)
+                  if rep>0:times[folder].append(float(sec))
+          a,b = [statistics.median(items) for items in times.values()]
+          print('CONTROL',sample,'two standard reads and ten separate assignments matched on all undirected bonds, orders, coordinates and elements')
+          print('RESULT',sample,'assignment only',a,b,a/b,'seconds before/after and speedup',times)
+          PY
