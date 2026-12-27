@@ -45,14 +45,16 @@ jobs:
           print('REPRODUCE python -c "'+command+'"')
           check = """
           from pathlib import Path
-          import sys
+          import sys, io
           import numpy as np
           assert Path(p.structure.__file__).resolve() == Path('parmed/structure.py').resolve()
           assert Path(p.utils.pairlist.__file__).resolve() == Path('parmed/utils/pairlist.py').resolve()
           edges = sorted((min(b.atom1.idx,b.atom2.idx),max(b.atom1.idx,b.atom2.idx),b.order) for b in s.bonds)
           sys.stdout.flush()
           for array in [np.asarray(edges),s.coordinates,np.asarray([a.atomic_number for a in s.atoms])]:
-              np.save(sys.stdout.buffer, array, allow_pickle=False)
+              buf = io.BytesIO()
+              np.save(buf, array, allow_pickle=False)
+              sys.stdout.buffer.write(buf.getbuffer())
           """
           normal = f"import parmed as p; s=p.read_PDB('test/files/{sample}'); print(-1, len(s.atoms), len(s.bonds))"
           expected = {'overflow.pdb':(114277,89177),'4lyt_vmd.pdb':(110237,74843)}[sample]
