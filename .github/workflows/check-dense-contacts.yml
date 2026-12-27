@@ -1,0 +1,109 @@
+name: Verify all distance contacts across four radii in 2src and 1kx5
+on:
+  push:
+    branches: ['verify/dense-contacts-cdd1e60']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {python: '3.12', numpy: '1.26.4'}
+          - {python: '3.12', numpy: '2.5.5'}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: cdd1e60ea2e43503a3ff62f920965c8f5d5f396d
+          fetch-depth: 4
+          persist-credentials: false
+          path: after
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Prepare and verify the two source trees
+        run: |
+          git -C after worktree add --detach ../before ea32b47be30766c692d3079ee461cd0e7ad04374
+          git -C after log -4 --format=%H
+          test "$(git -C after rev-parse HEAD)" = "cdd1e60ea2e43503a3ff62f920965c8f5d5f396d"
+          test "$(git -C after rev-parse HEAD^^^)" = "ea32b47be30766c692d3079ee461cd0e7ad04374"
+          test "$(git -C before rev-parse HEAD)" = "ea32b47be30766c692d3079ee461cd0e7ad04374"
+          git -C after diff --exit-code HEAD^^^ HEAD -- test/files
+          python -m pip install numpy==${{ matrix.numpy }}
+      - name: Compare all partner rows and check direct distances
+        working-directory: after
+        env:
+          OPENBLAS_NUM_THREADS: 1
+          PYTHONHASHSEED: 0
+        run: |
+          python -u - <<'PY'
+          import gc
+          import platform
+          import runpy
+          import statistics
+          import sys
+          import time
+          from pathlib import Path
+          import numpy as np
+          import parmed as p
+          from parmed.utils import find_atom_pairs
+
+          assert Path(p.utils.pairlist.__file__).resolve() == Path('parmed/utils/pairlist.py').resolve()
+          assert find_atom_pairs is p.utils.pairlist.find_atom_pairs
+          original = runpy.run_path('../before/parmed/utils/pairlist.py')['find_atom_pairs']
+          print("ENV", platform.platform(), sys.version, np.__version__)
+
+          from collections import Counter
+          print('CPU',next(line.strip() for line in open('/proc/cpuinfo') if 'model name' in line))
+          print('CONTROL radius in angstrom, all coordinate rows tested, before/after ms, six alternating rounds')
+          for sample in ('2src','1kx5'):
+              obj = p.read_PDB('test/files/' + sample + '.pdb', skip_bonds=True)
+              xyz = obj.coordinates.copy()
+              atoms = obj.atoms
+              size = len(atoms)
+              assert xyz.shape == (size, 3) and np.isfinite(xyz).all()
+              assert size == {'2src':3915,'1kx5':16755}[sample]
+              subset = None
+              if sample=='1kx5':
+                  subset = {a for a in atoms if a.residue.name in ('DA','DG','DC','DT','A','G','T','C')}
+                  print('INPUT selected residues',Counter(a.residue.name for a in subset))
+                  assert 0 < len(subset) < size
+              ids = np.array([i for i,a in enumerate(atoms) if subset is None or a in subset])
+              targets = xyz[ids]
+              print('INPUT',sample,'rows',size,'allowed targets',len(ids))
+              for radius in (2.5,5.0,8.0,12.0):
+                  ref = original(obj,radius,subset)
+                  out = find_atom_pairs(obj,radius,subset)
+                  assert len(ref)==len(out)==size and ref==out
+                  nclose = 0
+                  for start in range(0,size,64):
+                      diff = xyz[start:start+64,None,:] - targets[None,:,:]
+                      near = np.einsum('ijk,ijk->ij',diff,diff) < radius**2
+                      for k,mask in enumerate(near,start):
+                          row=out[k]
+                          assert atoms[k] not in row and (subset is None or row<=subset)
+                          idx=ids[mask]
+                          expected={atoms[t] for t in idx if t!=k}
+                          assert expected<=row,(sample,radius,k)
+                          nclose += len(expected)
+                  total = sum(map(len,out))
+                  print('CONTROL',sample,radius,'exact row agreement',size,'directed close contacts',nclose,'candidates',total)
+                  del ref,out,row
+                  timings=[[],[]]
+                  for i in range(6):
+                      for j in ([0,1] if i%2==0 else [1,0]):
+                          call = (original,find_atom_pairs)[j]
+                          gc.collect()
+                          start = time.perf_counter()
+                          rows = call(obj,radius,subset)
+                          timings[j].append(1000*(time.perf_counter()-start))
+                          assert len(rows)==size and sum(map(len,rows))==total
+                          del rows
+                  a,b=map(statistics.median,timings)
+                  print('SAMPLES',sample,radius,timings)
+                  print('RESULT',sample,radius,round(a,3),round(b,3),round(a/b,3),'wins',sum(x>y for x,y in zip(*timings)))
+              np.testing.assert_array_equal(xyz,obj.coordinates)
+          PY
