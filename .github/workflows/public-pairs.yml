@@ -55,7 +55,7 @@ jobs:
           original = runpy.run_path('../before/parmed/utils/pairlist.py')['find_atom_pairs']
           print("ENV", platform.platform(), sys.version, np.__version__)
 
-          for sample in ('ligand', '2koc', '2src', '1kx5'):
+          for sample in ('methanol_ions', '2koc', '2src', '1kx5'):
               obj = p.read_PDB('test/files/' + sample + '.pdb', skip_bonds=True)
               frames = obj.get_coordinates('all')
               atoms = obj.atoms
