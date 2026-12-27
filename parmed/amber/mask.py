@@ -2,6 +2,8 @@
 Module for evaluating Amber Mask strings and translating them into lists in
 which a selected atom is 1 and one that's not is 0.
 """
+from functools import lru_cache
+
 from ..exceptions import MaskError
 from ..periodic_table import AtomicNum
 
@@ -615,15 +617,17 @@ class AmberMask(object):
             except KeyError:
                 raise MaskError('Unknown element %s' % atname)
         else:
+            matches = lru_cache(_nameMatch)
             for i, atom in enumerate(self.parm.atoms):
-                mask[i] = mask[i] | int(_nameMatch(atname, getattr(atom, key)))
+                mask[i] = mask[i] | int(matches(atname, str(getattr(atom, key))))
 
     #======================================================
 
     def _resname_select(self, resname, mask):
         """ Fills a _mask array with all residue names of a given name """
+        matches = lru_cache(_nameMatch)
         for i, atm in enumerate(self.parm.atoms):
-            if _nameMatch(resname, atm.residue.name):
+            if matches(resname, str(atm.residue.name)):
                 mask[i] = 1
             elif resname.isdigit():
                 mask[i] = mask[i] | int(int(resname) == atm.residue.idx + 1)
@@ -680,7 +684,7 @@ def _nameMatch(atnam1, atnam2):
     atnam1 = atnam1.replace('\\+', R).replace('+',r'\+').replace(R, '+')
     # Now replace just the first instance of atnam2 in atnam2 with '', and
     # return *not* that
-    return atnam1 == atnam2 or not bool(re.sub(atnam1, '', atnam2, 1))
+    return atnam1 == atnam2 or not bool(re.sub(atnam1, '', atnam2, count=1))
 
 #+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 
