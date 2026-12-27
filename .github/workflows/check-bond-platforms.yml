@@ -1,0 +1,118 @@
+name: Check bond searches against direct distances on Intel Mac
+on:
+  push:
+    branches: ['verify/intel-mac-bonds-cdd1e60']
+permissions:
+  contents: read
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: macos-15-intel, numpy: '2.3.5'}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: cdd1e60ea2e43503a3ff62f920965c8f5d5f396d
+          fetch-depth: 4
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify revisions and test files
+        run: |
+          git log -4 --format=%H
+          test "$(git rev-parse HEAD)" = cdd1e60ea2e43503a3ff62f920965c8f5d5f396d
+          test "$(git rev-parse HEAD~3)" = ea32b47be30766c692d3079ee461cd0e7ad04374
+          git diff --exit-code HEAD~3 HEAD -- test/files
+          git worktree add --detach ../upstream HEAD~3
+          python -m pip install numpy==${{ matrix.numpy }} pytest
+      - name: Run all new tests
+        run: |
+          python -m pytest -v test/test_parmed_structure.py -k 'test_find_atom_pairs or test_assign_bonds_from_templates_only or test_assign_bonds_with_partial_templates'
+      - name: Compare actual structures and check synthetic neighbors without a grid
+        run: |
+          python -u - <<'PY'
+          import itertools, os, platform, subprocess, sys, time, statistics
+          from pathlib import Path
+          import numpy as np
+          import parmed as p
+          print('ENV', sys.version, platform.platform(), platform.machine(), np.__version__, np.dtype(int), p.__file__)
+          assert Path(p.__file__).resolve() == Path('parmed/__init__.py').resolve()
+          rng = np.random.default_rng(848)
+          old = {}
+          exec(Path('../upstream/parmed/utils/pairlist.py').read_text(), old)
+          radius = np.sqrt(max(p.structure.STANDARD_BOND_LENGTHS_SQUARED.values()))
+          cutoff = p.structure.STANDARD_BOND_LENGTHS_SQUARED[6, 6]
+          count = nrows = nclose = nbonds = 0
+          for rep in range(32):
+              s = p.Structure()
+              # 27 cells about a common center and points straddling voxel faces.
+              pts = np.array(list(itertools.product([-1.,0.,1.], repeat=3))) * radius
+              pts = np.nextafter(pts, rng.choice([-np.inf, np.inf], size=pts.shape))
+              cc = np.sqrt(cutoff)
+              probes = [[0., 10., 0.], [np.nextafter(cc, 0.), 10., 0.], [cc, 10., 0.], [np.nextafter(cc, np.inf), 10., 0.]]
+              xyz = np.vstack([pts, rng.uniform(-6.,6.,(38,3)), probes])
+              xyz = xyz[:,np.roll(np.arange(3), rep%3)]
+              for i in range(len(xyz)):
+                  s.add_atom(p.Atom(name='C'+str(i), atomic_number=6), 'ZZX', 1)
+              s.coordinates = xyz
+              dif = xyz[:,None,:] - xyz[None,:,:]
+              d2 = dif[:,:,0]**2 + dif[:,:,1]**2 + dif[:,:,2]**2
+              near = d2 < radius**2
+              np.fill_diagonal(near, False)
+              for subset in [None, set(), {s.atoms[rep]}, set(s.atoms[::3]), set(s.atoms)]:
+                  expected = old['find_atom_pairs'](s, radius, subset)
+                  got = p.utils.find_atom_pairs(s, radius, subset)
+                  assert got == expected and len(got) == len(xyz)
+                  allowed = [subset is None or a in subset for a in s.atoms]
+                  mask = near & np.array(allowed)
+                  for i,row in enumerate(got):
+                      indices = {a.idx for a in row}
+                      assert i not in indices and all(allowed[j] for j in indices)
+                      assert set(np.flatnonzero(mask[i])) <= indices
+                  count += 1
+                  nrows += len(got)
+                  nclose += int(mask.sum())
+              s.assign_bonds()
+              expected = set(zip(*np.where(np.triu(d2 < cutoff, 1))))
+              got = {tuple(sorted((b.atom1.idx,b.atom2.idx))) for b in s.bonds}
+              assert len(got) == len(s.bonds) and got == expected, (rep, got^expected)
+              nbonds += len(got)
+          print('DIRECT',count,'cases',nrows,'rows',nclose,'directed neighbors',nbonds,'bonds; all matched')
+          # Compare parser results in separate interpreters using their own source trees.
+          code = """
+          import sys, io, time, numpy as np, parmed as p
+          from pathlib import Path
+          assert Path(p.structure.__file__).resolve()==Path('parmed/structure.py').resolve()
+          assert Path(p.utils.pairlist.__file__).resolve()==Path('parmed/utils/pairlist.py').resolve()
+          for fn in ['2koc.pdb','2koc.cif','4lzt.pdb','1az5.cif','gaucu.pdb','waterbox.pdb']:
+              read = p.read_PDB if fn.endswith('pdb') else p.read_CIF
+              start = time.perf_counter()
+              s = read('test/files/'+fn)
+              elapsed = time.perf_counter()-start
+              coords = s.get_coordinates('all')
+              if fn.startswith('2koc'):
+                  assert coords.shape == (20,451,3)
+                  assert not np.array_equal(coords[0],coords[1])
+              edges = sorted((min(b.atom1.idx,b.atom2.idx),max(b.atom1.idx,b.atom2.idx),b.order) for b in s.bonds)
+              print(fn,len(s.atoms),len(edges),len(coords),elapsed,flush=True,file=sys.stderr)
+              for arr in (coords, np.asarray(edges), np.array([a.atomic_number for a in s.atoms])):
+                  buf=io.BytesIO()
+                  np.save(buf,arr,allow_pickle=False)
+                  sys.stdout.buffer.write(buf.getvalue())
+          """
+          def read(path):
+              r = subprocess.run([sys.executable, '-c', code],cwd=path,stdout=subprocess.PIPE,check=True)
+              assert len(r.stdout)>0
+              return r.stdout
+          baseline = read('../upstream')
+          assert baseline == read('.')
+          print('PARSERS 6 matched: all models, elements and sorted edges with bond orders')
+          PY
