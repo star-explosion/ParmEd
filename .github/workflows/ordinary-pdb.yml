@@ -1,0 +1,116 @@
+name: Compare complete PDB reads across nine sizes and compositions
+on:
+  push:
+    branches: ['verify/ordinary-pdb-cdd1e60']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: cdd1e60ea2e43503a3ff62f920965c8f5d5f396d
+          fetch-depth: 4
+          persist-credentials: false
+          path: after
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Prepare and verify the two source trees
+        run: |
+          git -C after worktree add --detach ../before ea32b47be30766c692d3079ee461cd0e7ad04374
+          git -C after log -4 --format=%H
+          test "$(git -C after rev-parse HEAD)" = "cdd1e60ea2e43503a3ff62f920965c8f5d5f396d"
+          test "$(git -C after rev-parse HEAD^^^)" = "ea32b47be30766c692d3079ee461cd0e7ad04374"
+          test "$(git -C before rev-parse HEAD)" = "ea32b47be30766c692d3079ee461cd0e7ad04374"
+          python -m pip install numpy==1.26.4
+      - name: Compare complete reads in rotated order
+        env:
+          OPENBLAS_NUM_THREADS: 1
+          PYTHONHASHSEED: 0
+        run: |
+          python -u - <<'PY'
+          import io, json, platform, statistics, subprocess, sys
+          from pathlib import Path
+          import numpy as np
+
+          samples = ['ligand.pdb','ala_ala_ala.pdb','gaucu.pdb','1az5.pdb','2igd.pdb','2koc.pdb','2src.pdb','2igd_924wat.pdb','1kx5.pdb']
+          print("ENV", platform.platform(), sys.version, np.__version__)
+          for sample in samples:
+              a,b = (Path(mode,'test/files',sample).read_bytes() for mode in ('before','after'))
+              assert a and a == b
+
+          worker = """
+          import gc, io, json, sys, time
+          from pathlib import Path
+          import numpy as np
+          import parmed as p
+          from parmed import structure as m
+          cwd = Path.cwd()
+          assert Path(m.__file__).resolve() == cwd / 'parmed/structure.py'
+          assert Path(p.utils.pairlist.__file__).resolve() == cwd / 'parmed/utils/pairlist.py'
+          queries = []
+          if sys.argv[1]=='0':
+              if cwd.name == 'before':
+                  original = m.find_atom_pairs
+                  def counted(struct, dist, subset):
+                      queries.append([len(struct.atoms),len(subset)])
+                      return original(struct, dist, subset)
+                  m.find_atom_pairs = counted
+              else:
+                  original = m._iter_atom_pairs
+                  def counted(coords, dist, q, candidates):
+                      q = list(q)
+                      queries.append([len(q),len(candidates)])
+                      return original(coords,dist,q,candidates)
+                  m._iter_atom_pairs = counted
+
+          for sample in sys.argv[2:]:
+              queries.clear()
+              gc.collect()
+              start = time.perf_counter_ns()
+              s = p.read_PDB('test/files/'+sample)
+              ms = (time.perf_counter_ns() - start)/1e6
+              edges = sorted((min(b.atom1.idx,b.atom2.idx), max(b.atom1.idx,b.atom2.idx), b.order) for b in s.bonds)
+              atoms = [(a.name, a.atomic_number, a.residue.name, a.residue.idx) for a in s.atoms]
+              coords = s.get_coordinates('all')
+              assert len(atoms)>0 and coords.shape[1:]==(len(atoms),3)
+              if sample=='2koc.pdb':
+                  assert coords.shape[0]==20
+              print(json.dumps([sample,ms,queries,edges,atoms]),flush=True)
+              buf = io.BytesIO()
+              np.save(buf,coords,allow_pickle=False)
+              sys.stdout.buffer.write(buf.getbuffer())
+              del s
+          """
+          results = {s:{'before':[], 'after':[]} for s in samples}
+          reference = {}
+          for i in range(9):
+              order = samples[i:]+samples[:i]
+              for mode in (['before','after'] if i%2==0 else ['after','before']):
+                  stream = io.BytesIO(subprocess.check_output([sys.executable,'-c',worker,str(i),*order],cwd=mode))
+                  for expected in order:
+                      sample,ms,queries,edges,atoms = json.loads(stream.readline())
+                      assert sample == expected
+                      coords = np.load(stream,allow_pickle=False)
+                      if sample not in reference:
+                          reference[sample] = (edges,atoms,coords)
+                      bonds0,atoms0,xyz0 = reference[sample]
+                      assert edges==bonds0 and atoms==atoms0, (sample,i,mode)
+                      np.testing.assert_array_equal(coords,xyz0)
+                      if i==0:
+                          print('INPUT',sample,mode,'atoms',len(atoms),'bonds',len(edges),'frames',len(coords),'queries,candidates',queries)
+                      else:
+                          results[sample][mode].append(ms)
+                  assert not stream.read()
+
+          for sample,rows in results.items():
+              a,b = rows.values()
+              assert len(a)==len(b)==8
+              m,n = statistics.median(a),statistics.median(b)
+              print('SAMPLES',sample,'ms',*[list(map(lambda v:round(v,3),x)) for x in [a,b]])
+              print(f'RESULT {sample} {m:.3f} -> {n:.3f} ms {m/n:.3f}x faster in {sum(x>y for x,y in zip(a,b))}/8 pairs')
+          print('RESULT',2*9*len(samples),'reads matched atom names, elements, residue labels and indices, undirected bonds and orders, and all coordinate frames')
+          PY
