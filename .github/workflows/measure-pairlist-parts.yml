@@ -1,0 +1,106 @@
+name: Measure query restriction and scalar voxel offsets separately
+on:
+  push:
+    branches: ['verify/pairlist-parts-cdd1e60']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 13
+    strategy:
+      fail-fast: false
+      matrix:
+        pdb: [overflow.pdb, 4lyt_vmd.pdb]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: cdd1e60ea2e43503a3ff62f920965c8f5d5f396d
+          fetch-depth: 4
+          persist-credentials: false
+          path: combined
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Prepare the original and final versions and two controls
+        run: |
+          test "$(git -C combined rev-parse HEAD^^^)" = ea32b47be30766c692d3079ee461cd0e7ad04374
+          test "$(git -C combined rev-parse HEAD)" = cdd1e60ea2e43503a3ff62f920965c8f5d5f396d
+          git -C combined worktree add --detach ../original ea32b47be30766c692d3079ee461cd0e7ad04374
+          git -C combined worktree add --detach ../scalar ea32b47be30766c692d3079ee461cd0e7ad04374
+          git -C combined worktree add --detach ../restricted cdd1e60ea2e43503a3ff62f920965c8f5d5f396d
+          python - <<'PY'
+          from pathlib import Path
+          pairlist = 'parmed/utils/pairlist.py'
+          for variant, changes in [
+              ('scalar', [('for i, v in enumerate(voxels):','for i, (x, y, z) in enumerate(voxels):'),
+                          ('tuple(v + [ii, jj, kk])','(x + ii, y + jj, z + kk)')]),
+              ('restricted', [('x, y, z = voxels[i]', 'v = voxels[i]'),
+                              ('(x + ii, y + jj, z + kk)', 'tuple(v + [ii, jj, kk])')])
+          ]:
+              path = Path(variant, pairlist)
+              text = path.read_text()
+              for old,new in changes:
+                  assert text.count(old)==1
+                  text = text.replace(old,new)
+              path.write_text(text)
+          PY
+          git -C scalar diff
+          git -C restricted diff
+          for mode in original scalar restricted; do
+            cmp "$mode/test/files/${{ matrix.pdb }}" "combined/test/files/${{ matrix.pdb }}"
+          done
+          python -m pip install numpy==2.3.5
+      - name: Check complete reads in fresh processes in balanced order
+        env:
+          FILE: ${{ matrix.pdb }}
+          OPENBLAS_NUM_THREADS: 1
+          PYTHONHASHSEED: 0
+        run: |
+          python -u - <<'PY'
+          import sys, io, os, json, statistics, subprocess, platform
+          import numpy as np
+          print('ENV', platform.platform(), sys.version, np.__version__)
+          worker = """
+          import parmed as p, numpy as np
+          import os, io, gc, time, sys, json, resource, pathlib
+          root = pathlib.Path.cwd()
+          assert pathlib.Path(p.structure.__file__).resolve()==root/'parmed/structure.py'
+          assert pathlib.Path(p.utils.pairlist.__file__).resolve()==root/'parmed/utils/pairlist.py'
+          sample = os.environ['FILE']
+          gc.collect()
+          start=time.perf_counter()
+          s=p.read_PDB('test/files/'+sample)
+          dt=time.perf_counter()-start
+          peak=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024
+          expected={'overflow.pdb':(114277,89177), '4lyt_vmd.pdb':(110237,74843)}
+          assert (len(s.atoms),len(s.bonds))==expected[sample]
+          edges=sorted((min(b.atom1.idx,b.atom2.idx),max(b.atom1.idx,b.atom2.idx),b.order) for b in s.bonds)
+          print(json.dumps([dt,peak]),flush=True)
+          for x in (np.asarray(edges),s.coordinates,np.asarray([a.atomic_number for a in s.atoms])):
+              data=io.BytesIO()
+              np.save(data,x,allow_pickle=False)
+              sys.stdout.buffer.write(data.getbuffer())
+          """
+          names=['original','scalar','restricted','combined']
+          results={k:[] for k in names}
+          ref=None
+          for trial, order in enumerate(['0123','0132','1203','2310','3021']):
+              for idx in order:
+                  mode=names[int(idx)]
+                  buf=io.BytesIO(subprocess.check_output([sys.executable,'-c',worker],cwd=mode))
+                  secs,mem=json.loads(buf.readline())
+                  values=[np.load(buf,allow_pickle=False) for _ in range(3)]
+                  if ref is None:
+                      ref=values
+                  for x,y in zip(ref,values):
+                      np.testing.assert_array_equal(x,y,strict=True)
+                  if trial:
+                      results[mode].append((secs,mem))
+                  print('SAMPLES',trial,mode,round(secs,4),round(mem,1))
+          for mode in names:
+              assert len(results[mode])==4
+              dt,rss=map(statistics.median,zip(*results[mode]))
+              print('RESULT',os.environ['FILE'],mode,round(dt,4),'s',round(rss,1),'MiB')
+          print('CONTROL all 20 reads match in bond pairs, orders, coordinates and elements')
+          PY
