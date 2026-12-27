@@ -1860,6 +1860,15 @@ class TestAmberMask(unittest.TestCase):
 
         self.assertEqual({parm.atoms[i].residue.idx for i in mask_res12.Selected()}, {0, 1})
 
+    def test_repeated_atom_types(self):
+        parm = Structure()
+        for atom_type in (12, 24, 12):
+            parm.add_atom(pmd.Atom(name='C', type=atom_type), 'LIG', 1)
+        selector = mask.AmberMask(parm, '@%1*')
+        self.assertEqual(selector.Selection(), [1, 0, 1])
+        parm.atoms[0].type = 24
+        self.assertEqual(selector.Selection(), [0, 0, 1])
+
     def test_illegal_masks(self):
         """ Test bad mask strings """
         parm = load_file(get_fn('ash.parm7'), get_fn('ash.rst7'))
